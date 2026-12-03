@@ -69,7 +69,10 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # Check if Supabase is configured
-HAS_SUPABASE = "supabase" in st.secrets if hasattr(st, "secrets") else False
+try:
+    HAS_SUPABASE = "supabase" in st.secrets
+except Exception:           # no secrets.toml at all (e.g. running locally)
+    HAS_SUPABASE = False
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
 with st.sidebar:
@@ -79,7 +82,7 @@ with st.sidebar:
     # ── Page navigation ────────────────────────────────────────────────────
     page = st.radio(
         "Navigate",
-        ["🔬 New analysis", "📂 Run history", "🔁 Compare runs"],
+        ["🔬 New analysis", "📂 Run history", "🔁 Compare runs", "🔮 Forecast"],
         label_visibility="collapsed",
     )
     st.markdown("---")
@@ -1929,3 +1932,11 @@ elif page == "🔁 Compare runs":
                         margin=dict(l=280, r=20, t=50, b=30),
                     )
                     st.plotly_chart(fig, width='stretch')
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  PAGE: FORECAST  (findings + parts forecast by aircraft age and type)
+# ════════════════════════════════════════════════════════════════════════════
+elif page == "🔮 Forecast":
+    from core import forecast_page
+    forecast_page.render(HAS_SUPABASE)
