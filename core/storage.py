@@ -5,6 +5,7 @@ Supabase integration for saving and loading pipeline run history.
 Uses direct HTTP for storage uploads (supabase-py v2 compatibility).
 """
 
+import json
 import uuid
 from typing import Optional
 
@@ -352,3 +353,123 @@ def compare_runs(run_id_a: str, run_id_b: str) -> pd.DataFrame:
     merged["defect"]      = merged["location"] + " — " + merged["damage_type"]
     merged = merged.sort_values("score_b", ascending=False).reset_index(drop=True)
     return merged
+
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  FORECAST ARCHIVE  (aircraft_events / event_defects / event_materials)
+# ═══════════════════════════════════════════════════════════════════════════
+_ARCHIVE_PAGE = 1000          # PostgREST returns at most 1000 rows per request
+_EVENT_COLS = ["event_id", "ac_reg", "ac_type", "workscope", "event_date", "delivery_date",
+               "flight_hours", "flight_cycles", "age_years", "total_nrcs"]
+_DEFECT_COLS = ["event_id", "defect_key", "location", "damage_type", "nrc_count", "total_mhrs"]
+_MATERIAL_COLS = ["event_id", "part_number", "material_description", "uom",
+                  "material_type", "total_qty", "n_calls", "linked_defects"]
+
+
+def _records(df: pd.DataFrame) -> list:
+    """DataFrame -> JSON-safe records (NaN -> null, numpy types -> python)."""
+    if df is None or df.empty:
+        return []
+    return json.loads(df.to_json(orient="records"))
+
+
+def _date_or_none(x):
+    return None if x is None or pd.isna(x) else pd.Timestamp(x).strftime("%Y-%m-%d")
+
+
+def _num_or_none(x):
+    return None if x is None or pd.isna(x) else float(x)
+
+
+def save_event_package(pkg: dict):
+    """
+    Store one maintenance event in the forecast archive, replacing any
+    earlier version of the same event_id. Returns (ok, message).
+    """
+    sb = _client()
+    if sb is None:
+        return False, "No Supabase connection."
+    ev = pkg["event"]
+    eid = ev["event_id"]
+    try:
+        sb.table("event_defects").delete().eq("event_id", eid).execute()
+        sb.table("event_materials").delete().eq("event_id", eid).execute()
+        sb.table("aircraft_events").delete().eq("event_id", eid).execute()
+
+        row = {
+            "event_id": eid,
+            "ac_reg": ev.get("ac_reg") or "",
+            "ac_type": ev.get("ac_type") or "",
+            "workscope": ev.get("workscope") or "",
+            "event_date": _date_or_none(ev.get("event_date")),
+            "delivery_date": _date_or_none(ev.get("delivery_date")),
+            "flight_hours": _num_or_none(ev.get("flight_hours")),
+            "flight_cycles": _num_or_none(ev.get("flight_cycles")),
+            "age_years": _num_or_none(ev.get("age_years")),
+            "total_nrcs": int(ev.get("total_nrcs") or 0),
+        }
+        sb.table("aircraft_events").insert(row).execute()
+
+        for table, df, cols in (("event_defects", pkg["defects"], _DEFECT_COLS),
+                                ("event_materials", pkg["materials"], _MATERIAL_COLS)):
+            recs = _records(df[[c for c in cols if c in df.columns]])
+            for i in range(0, len(recs), 500):
+                sb.table(table).insert(recs[i:i + 500]).execute()
+        return True, (f"{len(pkg['defects'])} defect rows, "
+                      f"{len(pkg['materials'])} material rows")
+    except Exception as e:
+        return False, str(e)[:300]
+
+
+def _load_all(sb, table: str, cols: list) -> pd.DataFrame:
+    rows, start = [], 0
+    while True:
+        resp = (sb.table(table).select(",".join(cols))
+                  .range(start, start + _ARCHIVE_PAGE - 1).execute())
+        batch = resp.data or []
+        rows += batch
+        if len(batch) < _ARCHIVE_PAGE:
+            break
+        start += _ARCHIVE_PAGE
+    return pd.DataFrame(rows, columns=cols)
+
+
+def load_archive() -> dict:
+    """Load the whole forecast archive (paged, since tables exceed 1000 rows)."""
+    from core.forecast import empty_archive
+    arch = empty_archive()
+    sb = _client()
+    if sb is None:
+        return arch
+    try:
+        ev = _load_all(sb, "aircraft_events", _EVENT_COLS)
+        for c in ("event_date", "delivery_date"):
+            ev[c] = pd.to_datetime(ev[c], errors="coerce")
+        for c in ("flight_hours", "flight_cycles", "age_years", "total_nrcs"):
+            ev[c] = pd.to_numeric(ev[c], errors="coerce")
+        df = _load_all(sb, "event_defects", _DEFECT_COLS)
+        for c in ("nrc_count", "total_mhrs"):
+            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+        mt = _load_all(sb, "event_materials", _MATERIAL_COLS)
+        for c in ("total_qty", "n_calls"):
+            mt[c] = pd.to_numeric(mt[c], errors="coerce").fillna(0)
+        mt["linked_defects"] = mt["linked_defects"].fillna("")
+        return {"events": ev, "defects": df, "materials": mt}
+    except Exception as e:
+        st.warning(f"Could not load the forecast archive - have the tables been created? ({str(e)[:160]})")
+        return arch
+
+
+def delete_event(event_id: str) -> bool:
+    sb = _client()
+    if sb is None:
+        return False
+    try:
+        sb.table("event_defects").delete().eq("event_id", event_id).execute()
+        sb.table("event_materials").delete().eq("event_id", event_id).execute()
+        sb.table("aircraft_events").delete().eq("event_id", event_id).execute()
+        return True
+    except Exception as e:
+        st.warning(f"Could not delete event: {e}")
+        return False
