@@ -619,3 +619,50 @@ def backtest_scan(events, defects, grid=(0.4, 0.6, 0.8, 1.0, 1.5, 2.0), threshol
                          "improvement_pct": sm["improvement_pct"],
                          "wins_age": sm["wins_age"], "n_events": sm["n_events"]})
     return pd.DataFrame(rows)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  7. BUILD ARCHIVE EVENTS FROM A CLUSTERING ANALYSIS (no re-upload)
+# ═══════════════════════════════════════════════════════════════════════════
+def analysis_event_rows(results: dict) -> pd.DataFrame:
+    """
+    One starter row per aircraft in a clustering analysis (session results),
+    pre-filled with what the analysis already knows. The user only has to
+    add the age data. The revision number is read from the label
+    'PK-GLZ (00221737)'.
+    """
+    df = results["df"]
+    rows = []
+    for lab in sorted(df["project"].unique()):
+        m = re.search(r"\((\d{6,})\)", str(lab))
+        rows.append({
+            "analysis_label": lab,
+            "rev_no": norm_rev(m.group(1)) if m else "",
+            "ac_reg": re.sub(r"\s*\(.*\)\s*$", "", str(lab)).strip(),
+            "ac_type": str(results.get("ac_type") or "").strip(),
+            "workscope": str(results.get("workscope") or "").strip(),
+            "event_date": pd.NaT, "delivery_date": pd.NaT,
+            "flight_hours": np.nan, "flight_cycles": np.nan,
+        })
+    out = pd.DataFrame(rows)
+    out["event_date"] = pd.to_datetime(out["event_date"])
+    out["delivery_date"] = pd.to_datetime(out["delivery_date"])
+    return out
+
+
+def packages_from_analysis(results: dict, meta: pd.DataFrame) -> list:
+    """
+    Turn validated metadata rows (which carry 'analysis_label') into archive
+    packages using the NRC rows and MRM data already held by the analysis.
+    Returns [(meta_record, package), ...].
+    """
+    df = results["df"]
+    mrm_dict = results.get("mrm_dict") or {}
+    out = []
+    for rec in meta.to_dict("records"):
+        lab = rec.get("analysis_label")
+        rows = df[df["project"] == lab]
+        if rows.empty:
+            continue
+        out.append((rec, build_event_package(rec, rows.reset_index(drop=True), mrm_dict.get(lab))))
+    return out

@@ -6,6 +6,7 @@ forecast likely findings and parts for a future aircraft by age and type.
 Called from app.py:   forecast_page.render(HAS_SUPABASE)
 """
 
+import hashlib
 import io
 import os
 from datetime import date
@@ -343,18 +344,21 @@ def _forecast_tab(archive: dict):
 #  TAB 2 - BUILD ARCHIVE
 # ═══════════════════════════════════════════════════════════════════════════
 def _build_tab(archive: dict):
-    st.markdown("#### Add past maintenance events to the archive")
+    st.markdown("#### Add maintenance events to the archive")
     st.markdown(
-        "Each event needs its NRC file (MDR), optionally its material request file (MRM), "
-        "and the aircraft's age data. Files are matched to your age sheet by the "
-        "**revision number in the file name** - for example `_MDR_TRACKING_00221737.xlsx` "
-        "belongs to revision `00221737`. Re-uploading a revision replaces the old copy."
+        "There are two ways in. **Quick add** reuses the NRC and material data from an analysis "
+        "you have just run, so you only add the aircraft's age. **Bulk load** is for older "
+        "events you only have as files. Saving a revision again replaces its old copy."
     )
     with st.expander("⚙️ First-time setup: create the archive tables in Supabase"):
         st.markdown("Run this once in the Supabase **SQL Editor**:")
         st.code(SQL_SETUP, language="sql")
 
-    st.markdown("##### Step 1 - Fill in the aircraft age sheet")
+    _quick_add_from_analysis(archive)
+
+    st.markdown("---")
+    st.markdown("##### 📂 Bulk load older events from files")
+    st.markdown("###### Step 1 - Fill in the aircraft age sheet")
     st.markdown(
         "One row per revision: `rev_no`, `ac_reg`, `ac_type` (e.g. A320-200), `workscope`, "
         "`event_date` (induction), `delivery_date`, `flight_hours`, `flight_cycles` at induction. "
@@ -365,7 +369,7 @@ def _build_tab(archive: dict):
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     meta_file = st.file_uploader("Upload your filled age sheet", type=["xlsx", "xls", "csv"], key="fc_meta")
 
-    st.markdown("##### Step 2 - Upload the event files")
+    st.markdown("###### Step 2 - Upload the event files")
     u1, u2 = st.columns(2)
     mdr_files = u1.file_uploader("NRC files (MDR) - select many", type=["xlsx", "xls"],
                                  accept_multiple_files=True, key="fc_mdr")
@@ -378,6 +382,73 @@ def _build_tab(archive: dict):
         st.info("Upload the age sheet to continue.")
 
     _manage_archive(archive)
+
+
+def _quick_add_from_analysis(archive: dict):
+    st.markdown("##### ⚡ Quick add: use the analysis you just ran")
+    R = st.session_state.get("results")
+    if not R or R.get("df") is None or len(R["df"]) == 0:
+        st.info("Run an analysis in **🔬 New analysis** first. Its NRC (MDR) and material (MRM) "
+                "data are then reused here, so there is nothing to upload again. This works "
+                "within the same session; after a page refresh, run the analysis again.")
+        return
+
+    base = fc.analysis_event_rows(R)
+    st.markdown(
+        f"The analysis contains **{len(base)}** aircraft. Complete the age data below, check the "
+        "revision number, then add them. Delivery and induction dates give the age; flight hours "
+        "and cycles are optional but sharpen the forecast."
+    )
+    key = "fc_quick_" + hashlib.md5("|".join(base["analysis_label"]).encode()).hexdigest()[:8]
+    cc = st.column_config
+    edited = st.data_editor(
+        base, hide_index=True, width="stretch", num_rows="fixed", key=key,
+        column_config={
+            "analysis_label": cc.TextColumn("From analysis", disabled=True),
+            "rev_no": cc.TextColumn("Revision no.", help="Needed - it identifies the event."),
+            "ac_reg": cc.TextColumn("Aircraft"),
+            "ac_type": cc.TextColumn("Type", help="Use the same spelling every time, e.g. A320-200."),
+            "workscope": cc.TextColumn("Workscope"),
+            "event_date": cc.DateColumn("Induction date", format="YYYY-MM-DD"),
+            "delivery_date": cc.DateColumn("Delivery date", format="YYYY-MM-DD"),
+            "flight_hours": cc.NumberColumn("Flight hours", min_value=0, step=500),
+            "flight_cycles": cc.NumberColumn("Flight cycles", min_value=0, step=500),
+        })
+
+    ed = edited.copy()
+    ed["rev_no"] = ed["rev_no"].fillna("").astype(str).str.strip()
+    ed["ac_type"] = ed["ac_type"].fillna("").astype(str).str.strip()
+    incomplete = ed[(ed["rev_no"] == "") | (ed["ac_type"] == "")]
+    for r in incomplete["analysis_label"]:
+        st.warning(f"{r}: a revision number and an aircraft type are required - skipped until filled in.")
+    ok = ed[(ed["rev_no"] != "") & (ed["ac_type"] != "")]
+    if ok.empty:
+        return
+    meta, problems = fc.validate_metadata(ok)
+    for pmsg in problems:
+        st.warning(pmsg)
+    if meta.empty:
+        return
+
+    existing = set(archive["events"]["event_id"]) if not archive["events"].empty else set()
+    n_over = int(meta["rev_no"].isin(existing).sum())
+    if n_over:
+        st.caption(f"{n_over} of these revisions are already in the archive and will be replaced.")
+    if st.button(f"💾 Add {len(meta)} aircraft to the forecast archive", type="primary", key="fc_quick_save"):
+        results = []
+        for rec, pkg in fc.packages_from_analysis(R, meta):
+            try:
+                good, msg = save_event_package(pkg)
+            except Exception as e:
+                good, msg = False, str(e)[:200]
+            results.append({"Revision": rec["rev_no"], "Aircraft": rec["ac_reg"],
+                            "Saved": "✅" if good else "❌", "Detail": msg})
+        st.dataframe(pd.DataFrame(results), hide_index=True, width="stretch")
+        _get_archive(force=True)
+        if results and all(r["Saved"] == "✅" for r in results):
+            st.success("Saved. The forecast now includes these events.")
+        else:
+            st.error("Some events failed - see the table. If a table does not exist, run the setup SQL above first.")
 
 
 def _review_and_save(archive, meta_file, mdr_files, mrm_files):
@@ -399,7 +470,7 @@ def _review_and_save(archive, meta_file, mdr_files, mrm_files):
     mrm_by = {fc.rev_from_filename(f.name): f for f in mrm_files}
     existing = set(archive["events"]["event_id"]) if not archive["events"].empty else set()
 
-    st.markdown("##### Step 3 - Review and save")
+    st.markdown("###### Step 3 - Review and save")
     review = pd.DataFrame({
         "Revision": meta["rev_no"], "Aircraft": meta["ac_reg"], "Type": meta["ac_type"],
         "Age (y)": meta["age_years"], "FH": meta["flight_hours"], "FC": meta["flight_cycles"],
